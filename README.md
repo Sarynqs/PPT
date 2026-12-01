@@ -87,10 +87,21 @@
 
 ## 用 GitHub 打包 exe
 
-1. 把本文件夹所有文件上传到仓库，包括 `.github/workflows/build.yml`。可以直接覆盖原来的 WeeklyReportUpdater 仓库。
-2. 推送后，Actions 会自动在 Windows 上打包。
-3. 在 Actions 这次运行页面底部的 **Artifacts** 里下载 `ZhouGeng`，里面有 `周更.exe`、`config.json` 和 README。
-4. 打 `v` 开头的 tag（例如 `v2.0`）会自动生成 Release。
+1. 把本文件夹所有文件上传到仓库，包括 `.github` 文件夹（里面有 `build.yml` 和 `prune-artifacts.yml`）。
+   可以直接覆盖原来的 WeeklyReportUpdater 仓库。
+2. 先放开权限：仓库 **Settings → Actions → General → Workflow permissions**，选
+   **Read and write permissions** → Save（不设的话发版那步会 403）。
+3. 平时推送后，Actions 只会"打包 + 自检"，**不保存任何产物**（不占 GitHub 的 500 MB 存储额度）。
+   要拿 exe 时这样做：
+   - **Actions** → 左侧 **打包 exe** → 右侧 **Run workflow**
+   - `release_tag` 填 `v2.1`（下次 `v2.2`，依次递增）→ 点绿色 **Run workflow**
+   - 等 3～5 分钟，回到仓库首页右侧 **Releases** → 点对应版本 → 下载 `ZhouGeng.zip`
+   - 解压得到 `ZhouGeng` 文件夹，里面有 `周更.exe`、`config.json` 和 README
+4. 打 `v` 开头的 tag（例如 `v2.0`）也会自动发版，和上面步骤等效。
+
+> Release 里的文件可以长期保留、反复下载，而且**不计入** Actions 的存储额度，所以发版都走这条路。
+> 如果只是临时想拿个产物，Run workflow 时勾 `upload_artifact` 也行，但 1 天后会自动删掉。
+> 仓库里还有一个 `Prune Actions storage` 工作流，每天自动清旧产物和过期缓存，不用手动管。
 
 > 仓库里不要上传公司的 xlsx / pptx，`.gitignore` 已经排除了。
 
