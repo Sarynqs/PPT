@@ -1,0 +1,96 @@
+name: Prune Actions storage
+
+# 定时清扫 Actions 存储：旧 artifact + 过期 cache 都算进额度。
+# 每天 03:00 UTC（北京时间 11:00）跑一次，也可以手动触发。
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write # 删除 artifact / cache 需要
+  contents: read
+
+concurrency:
+  group: prune-actions-storage
+  cancel-in-progress: true
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete stale artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo  = context.repo.repo;
+            const KEEP_NEWEST = 2;                        // 无论如何只留最新的 2 个
+            const MAX_AGE_DAYS = 1;                       // 超过 1 天的一律删
+
+            let all = [];
+            for (let page = 1; ; page++) {
+              const res = await github.rest.actions.listArtifactsForRepo({
+                owner, repo, per_page: 100, page,
+              });
+              all.push(...res.data.artifacts);
+              if (res.data.artifacts.length < 100) break;
+            }
+
+            all.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            const cutoff = Date.now() - MAX_AGE_DAYS * 86400 * 1000;
+            let deleted = 0, freedMB = 0;
+
+            for (let i = 0; i < all.length; i++) {
+              const a = all[i];
+              const tooOld = new Date(a.created_at).getTime() < cutoff;
+              const tooMany = i >= KEEP_NEWEST;
+              if (!tooOld && !tooMany) continue;
+              try {
+                await github.rest.actions.deleteArtifact({
+                  owner, repo, artifact_id: a.id,
+                });
+                deleted++;
+                freedMB += (a.size_in_bytes || 0) / 1024 / 1024;
+                console.log(`deleted: ${a.name}  ${a.created_at}`);
+              } catch (e) {
+                console.log(`skip ${a.name}: ${e.message}`);
+              }
+            }
+            console.log(`artifacts total=${all.length}, deleted=${deleted}, freed≈${freedMB.toFixed(1)} MB`);
+
+      - name: Delete expired caches
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo  = context.repo.repo;
+            const MAX_AGE_DAYS = 7;
+
+            let caches = [];
+            for (let page = 1; ; page++) {
+              const res = await github.rest.actions.getActionsCacheList({
+                owner, repo, per_page: 100, page,
+              });
+              caches.push(...res.data.actions_caches);
+              if (res.data.actions_caches.length < 100) break;
+            }
+
+            const cutoff = Date.now() - MAX_AGE_DAYS * 86400 * 1000;
+            let deleted = 0, freedMB = 0;
+
+            for (const c of caches) {
+              if (new Date(c.last_accessed_at || c.created_at).getTime() >= cutoff) continue;
+              try {
+                await github.rest.actions.deleteActionsCacheById({
+                  owner, repo, cache_id: c.id,
+                });
+                deleted++;
+                freedMB += (c.size_in_bytes || 0) / 1024 / 1024;
+                console.log(`deleted cache: ${c.key}`);
+              } catch (e) {
+                console.log(`skip cache ${c.key}: ${e.message}`);
+              }
+            }
+            console.log(`caches total=${caches.length}, deleted=${deleted}, freed≈${freedMB.toFixed(1)} MB`);

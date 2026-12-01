@@ -1,23 +1,63 @@
 name: 打包 exe
 
+# ── 存储策略（重要）──────────────────────────────────────────────────────────
+# GitHub Free 的 artifact 存储只有 500 MB（和 Packages 共享），默认保留 90 天。
+# 所以这里刻意做了三件事：
+#   1. 普通 push / PR → 只做「打包 + 自检」，**不上传任何产物**，零存储占用。
+#      打包过程本身不占存储，只有上传 artifact 才占。
+#   2. 要 exe → 发版（打 v* tag，或手动运行里填 release_tag），产物挂到 Release。
+#      Release 附件不计入 Actions 存储额度，可以长期保留、反复下载。
+#   3. 临时调试要产物 → 手动运行并勾选 upload_artifact，只保留 1 天自动过期。
+# ────────────────────────────────────────────────────────────────────────────
+
 on:
   push:
     branches: [main, master]
     tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".gitignore"
+      - "LICENSE"
+  pull_request:
+    branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "发版号（填了就在 Release 生成下载，例如 v2.1；不填则只打包自检）"
+        type: string
+        required: false
+        default: ""
+      upload_artifact:
+        description: "临时上传构建产物（1 天后自动删除；需要长期保留请填 release_tag）"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: write # 发版创建 Release 需要
+
+concurrency:
+  # 发版运行带上 tag 名，避免和普通 push 的运行互相取消
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.inputs.release_tag }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  ARTIFACT_RETENTION_DAYS: "1" # artifact 最短只能设 1 天
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30 # 防止卡死的构建一直占着运行
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: 安装依赖
         run: |
@@ -35,20 +75,53 @@ jobs:
       - name: 整理发布文件
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force release | Out-Null
-          Copy-Item dist\周更.exe release\
-          Copy-Item config.json release\
-          Copy-Item README.md release\
-          Compress-Archive -Path release\* -DestinationPath ZhouGeng.zip -Force
+          # 打成 ZhouGeng 文件夹，解压后是一个目录，不会把文件散一地
+          $out = "ZhouGeng"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "dist\周更.exe" -Destination $out
+          Copy-Item config.json     -Destination $out
+          Copy-Item README.md       -Destination $out
 
-      - name: 上传构建产物
+          $exe = Join-Path $out "周更.exe"
+          if (-not (Test-Path $exe)) { Write-Error "exe 没有生成"; exit 1 }
+          Get-ChildItem $out | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+          "exe 大小: {0:N1} MB" -f ((Get-Item $exe).Length / 1MB)
+
+      # ── 只有手动运行且勾选时才上传，1 天过期，平时不占额度 ──────────────────
+      - name: 上传临时产物（1 天）
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ZhouGeng
-          path: release/
+          name: ZhouGeng-${{ github.run_number }}
+          path: ZhouGeng/
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+          compression-level: 9
+          if-no-files-found: error
 
-      - name: 发布 Release（打 v 开头的 tag 时）
-        if: startsWith(github.ref, 'refs/tags/v')
+      # ── 发版：打 tag（v2.0），或在手动运行里填一个 tag 名，二者等效 ──────────
+      # 产物挂到 Release：长期可下载，且不计入 Actions 的 500 MB 存储额度。
+      - name: 打压缩包
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        shell: pwsh
+        run: |
+          Compress-Archive -Path ZhouGeng -DestinationPath ZhouGeng.zip -Force
+          "压缩包大小: {0:N1} MB" -f ((Get-Item ZhouGeng.zip).Length / 1MB)
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
           files: ZhouGeng.zip
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+
+      - name: 下载地址写进运行摘要
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $url = "${{ github.server_url }}/${{ github.repository }}/releases/tag/$tag"
+          "### 打包完成，产物已发布" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "下载地址：[$tag]($url)（在页面里下载 ZhouGeng.zip）" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
